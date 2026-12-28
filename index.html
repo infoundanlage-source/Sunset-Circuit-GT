@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Sunset Circuit • GT Series V19</title>
+  <title>Sunset Circuit • GT Series V20</title>
   <style>
     * {
       box-sizing: border-box;
@@ -1065,12 +1065,22 @@ input[type="range"].sens-range{display:block;touch-action:none;margin:0}
 @media (prefers-reduced-motion:reduce) {
   #tacho-card.is-redline #rpm-fill,#touch-controls #touch-nitro.is-ready {animation:none}
 }
+/* V20 · pause menu */
+#halt #panel #btn-volumes {grid-column:1/-1}
+#halt #panel #btn-volumes[aria-pressed="true"] {color:var(--gt-cyan);border-color:#67eaff70}
+@media (orientation:landscape) and (max-height:380px) {
+  #halt #panel {padding:10px 14px;gap:7px 14px}
+  #halt #panel .mini-btns {gap:5px}
+  #halt #panel .mini-btns .mini-btn {min-height:39px}
+  #halt #panel #resume {margin-top:0}
+}
 </style></head>
 <body class="lobby">
 <div id="district" hidden><span></span><b></b></div><div id="streak"></div><div id="cue" role="status" aria-live="polite" aria-atomic="true"></div><div id="meter"><i></i></div>
 <div id="halt" hidden><section id="panel" role="dialog" aria-modal="true" aria-label="Rennmenü"><h2>Rennpause <small id="fpsReading" title="Bildrate der letzten zwei Sekunden und Renderauflösung"></small></h2><div class="mini-btns">
 <button class="mini-btn" id="btn-cam">Kamera · Heck</button>
 <button class="mini-btn" id="btn-sound">Sound · An</button>
+<button class="mini-btn" id="btn-volumes" type="button" aria-pressed="true">Volumenlicht · An</button>
 <button class="mini-btn" id="btn-reset">Auf Strecke setzen</button>
 <button class="mini-btn" id="garageBtn">Fahrzeug wechseln</button></div>
 <button id="resume" class="primary-btn">Weiterfahren</button></section></div>
@@ -1663,8 +1673,10 @@ input[type="range"].sens-range{display:block;touch-action:none;margin:0}
           }`);
         const [a,b,c]=this.mips;
         this.finish=shader({src:null,b0:a.y.texture,b1:b.y.texture,b2:c.y.texture,
-          strength,radius,boost:0},`
+          strength,radius,boost:0,scatterMap:null,scatterMix:0},`
           uniform sampler2D src,b0,b1,b2;
+          uniform sampler2D scatterMap;
+          uniform float scatterMix;
           uniform float strength,radius,boost;
           void main(){
             vec3 base=texture2D(src,v).rgb;
@@ -1680,6 +1692,7 @@ input[type="range"].sens-range{display:block;touch-action:none;margin:0}
                       .35*texture2D(b1,v).rgb+mix(.12,.60,radius)*texture2D(b2,v).rgb;
             vec2 p=v-.5;
             vec3 color=base+glow*strength*5.;
+            if(scatterMix>0.)color+=texture2D(scatterMap,v).rgb*scatterMix;
             color*=1.-(.20+.20*boost)*smoothstep(.105,.57,dot(p,p));
             gl_FragColor=vec4(color,1.);
             #include <tonemapping_fragment>
@@ -1733,6 +1746,7 @@ input[type="range"].sens-range{display:block;touch-action:none;margin:0}
         const hdr=!!(gl.getExtension('EXT_color_buffer_float')||gl.getExtension('EXT_color_buffer_half_float'));
         this.buffer=new THREE.WebGLRenderTarget(1,1,{
           type:hdr?THREE.HalfFloatType:THREE.UnsignedByteType,depthBuffer:true,
+          depthTexture:new THREE.DepthTexture(1,1,THREE.UnsignedIntType),
           stencilBuffer:false,generateMipmaps:false
         });
         this.buffer.texture.name='GT linear scene + emitter mask';
@@ -1752,9 +1766,279 @@ input[type="range"].sens-range{display:block;touch-action:none;margin:0}
       }
       dispose(){this.buffer.dispose();for(const p of this.passes)p.dispose?.()}
     }
+    // V20 · Light scattering in the air. The main render supplies opaque depth.
+    // Back faces bound each lamp's footprint. All lamps share one instanced draw.
+    class VolumetricPass {
+      constructor(finish){
+        this.finish=finish;
+        this.enabled=read('gt-volume-light')!=='off';
+        this.tunnel=0;
+        this.lamps=[];
+        this.nearby=[];
+        this.target=new THREE.WebGLRenderTarget(1,1,{
+          depthBuffer:false,stencilBuffer:false,generateMipmaps:false,
+          minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter
+        });
+        this.target.texture.name='GT · scattered light';
+        this.oldClear=new THREE.Color();
+        this.headColor=new THREE.Color(0xb3d9ff);
+        this.frustum=new THREE.Frustum();
+        this.viewProjection=new THREE.Matrix4();
+        this.projectedSun=new THREE.Vector3();
+        this.from=new THREE.Vector3();
+        this.direction=new THREE.Vector3();
+        this.side=new THREE.Vector3();
+        this.uniforms={
+          sceneDepth:{value:null},
+          invSize:{value:new THREE.Vector2()},
+          invClip:{value:new THREE.Vector2()},
+          seconds:{value:0},
+          sunDisk:{value:new THREE.Vector4()},
+          sunlight:{value:new THREE.Vector3()}
+        };
+        const material={
+          uniforms:this.uniforms,depthWrite:false,depthTest:false,
+          transparent:true,blending:THREE.AdditiveBlending,toneMapped:false
+        };
+        const common=`
+          uniform highp sampler2D sceneDepth;
+          uniform vec2 invClip,invSize;
+          float eyeDistance(vec2 uv){
+            float d=texture2D(sceneDepth,uv).r;
+            return 1./mix(invClip.x,invClip.y,d);
+          }
+        `;
+        const proxy=new THREE.InstancedBufferGeometry();
+        proxy.copy(new THREE.BoxGeometry(2,2,1));
+        this.capacity=40;
+        this.attributes=['sourceL','axisR','acrossR','energyShape'].map(name=>{
+          const a=new THREE.InstancedBufferAttribute(new Float32Array(this.capacity*4),4);
+          proxy.setAttribute(name,a.setUsage(THREE.DynamicDrawUsage));
+          return a;
+        });
+        this.lights=new THREE.Mesh(proxy,new THREE.ShaderMaterial({
+          ...material,side:THREE.BackSide,
+          vertexShader:`
+            attribute vec4 sourceL,axisR,acrossR,energyShape;
+            varying vec3 start,delta,ray;
+            varying vec4 powerShape,profile;
+            void main(){
+              vec3 axis=axisR.xyz,across=acrossR.xyz,up=cross(axis,across);
+              float u=position.z+.5,reach=sourceL.w;
+              float r=mix(axisR.w,acrossR.w,u);
+              vec3 offset=cameraPosition-sourceL.xyz;
+              start=vec3(dot(offset,across)/energyShape.w,dot(offset,up),dot(offset,axis));
+              vec3 local=vec3(position.xy*r,u*reach);
+              delta=local-start;
+              ray=across*(local.x*energyShape.w)+up*local.y+axis*local.z-offset;
+              vec3 viewRay=mat3(viewMatrix)*ray;
+              profile=vec4(reach,axisR.w,(acrossR.w-axisR.w)/reach,-viewRay.z);
+              // Light travelling away from us contributes less, especially at grazing angles.
+              float backscatter=mix(.092,.73,smoothstep(.20,.80,abs(axis.y)));
+              powerShape=vec4(energyShape.rgb,backscatter);
+              gl_Position=projectionMatrix*vec4(viewRay,1.);
+            }`,
+          fragmentShader:common+`
+            uniform float seconds;
+            varying vec3 start,delta,ray;
+            varying vec4 powerShape,profile;
+            // Small, slow variations in world space keep the mist stable under camera motion.
+            float mist(vec3 p){
+              vec2 phase=vec2(dot(p,vec3(.39,.63,-.26)),dot(p,vec3(-.18,.37,.31)));
+              return 1.+.085*sin(phase.x+seconds*.43)*sin(phase.y-seconds*.27);
+            }
+            float sampleBeam(float u,vec2 a,vec2 b,vec2 radii,vec2 ends){
+              vec2 q=mix(a,b,u);
+              float radial=max(0.,1.-dot(q,q));
+              float t=mix(ends.x,ends.y,u*radii.x/mix(radii.y,radii.x,u));
+              float h=clamp((start.z+delta.z*t)/profile.x,0.,1.);
+              return radial*radial*(1.-smoothstep(.54,1.,h))*smoothstep(0.,.025,h);
+            }
+            void main(){
+              // Clip the view ray to the near plane, the first visible surface and both end caps.
+              float sceneZ=eyeDistance(gl_FragCoord.xy*invSize);
+              float dz=abs(delta.z)<.00001 ? .00001 : delta.z;
+              vec2 caps=(vec2(0.,profile.x)-start.z)/dz;
+              float ta=max(min(caps.x,caps.y),1./(invClip.x*profile.w));
+              float tb=min(max(caps.x,caps.y),min(1.,sceneZ/profile.w));
+              if(ta>=tb)discard;
+              vec3 p=start+ta*delta,s=start+tb*delta;
+              vec2 radii=profile.y+profile.z*vec2(p.z,s.z);
+              // Divide by the local radius. In this parameterisation the cone becomes
+              // a unit disc and the inverse-square attenuation cancels the Jacobian.
+              vec2 a=p.xy/radii.x,b=s.xy/radii.y,d=b-a;
+              float d2=max(dot(d,d),1.e-9),mid=-dot(a,d)/d2;
+              vec2 closest=a+mid*d;
+              float halfSpan=sqrt(max(0.,1.-dot(closest,closest))/d2);
+              float lo=max(0.,mid-halfSpan),hi=min(1.,mid+halfSpan);
+              if(hi<=lo)discard;
+              vec2 ends=vec2(ta,tb);
+              float u=.5*(lo+hi),stepU=.387298335*(hi-lo);
+              float integral=(5.*sampleBeam(u-stepU,a,b,radii,ends)
+                            +8.*sampleBeam(u,a,b,radii,ends)
+                            +5.*sampleBeam(u+stepU,a,b,radii,ends))/18.;
+              float distanceAlongRay=length(ray);
+              integral*=distanceAlongRay*(tb-ta)*(hi-lo)/(radii.x*radii.y);
+              float t=mix(ta,tb,u*radii.x/mix(radii.y,radii.x,u));
+              integral*=mist(cameraPosition+ray*t)*smoothstep(.12,1.4,distanceAlongRay*t);
+              float cosTheta=-delta.z/max(.001,distanceAlongRay);
+              float phase=mix(powerShape.w,1.32,smoothstep(-.93,.62,cosTheta));
+              vec3 light=powerShape.rgb*(integral*phase);
+              // Soft saturation prevents a head-on lamp from washing out the road.
+              gl_FragColor=vec4(3.*light/(1.+light*3.25),1.);
+            }`
+        }));
+        this.lights.frustumCulled=false;
+        // A small radial depth gather is only drawn when the sun is close to the view.
+        this.sun=new THREE.Mesh(new THREE.PlaneGeometry(2,2),new THREE.ShaderMaterial({
+          ...material,
+          vertexShader:`
+            uniform vec4 sunDisk;
+            void main(){gl_Position=vec4((sunDisk.xy+position.xy*sunDisk.zw)*2.-1.,0.,1.);}`,
+          fragmentShader:common+`
+            uniform vec4 sunDisk;
+            uniform vec3 sunlight;
+            void main(){
+              vec2 uv=gl_FragCoord.xy*invSize,toLight=sunDisk.xy-uv;
+              float d=length(toLight/sunDisk.zw);
+              if(d>=1.)discard;
+              float z=eyeDistance(uv);
+              float jitter=fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
+              float lit=0.;
+              for(int i=0;i<16;i++){
+                float u=(float(i)+jitter)*.061;
+                vec2 p=uv+toLight*u;
+                lit+=step(.999999,texture2D(sceneDepth,p).r)*(1.-u*.73);
+              }
+              float haze=lit*.0984*(1.-smoothstep(.06,1.,d))*smoothstep(2.,39.,z);
+              gl_FragColor=vec4(sunlight*(3.*haze*haze),1.);
+            }`
+        }));
+        this.sun.frustumCulled=false;
+      }
+      setSize(w,h){
+        this.target.setSize(w,h);
+        this.uniforms.invSize.value.set(1/w,1/h);
+      }
+      clearCourse(){
+        this.lamps.length=this.nearby.length=0;
+        this.tunnel=0;
+      }
+      register(pos,axis,across,length,r0,r1,aspect,color,strength){
+        const dir=axis.clone().normalize();
+        const width=across.clone().addScaledVector(dir,-dir.dot(across)).normalize();
+        const center=pos.clone().addScaledVector(dir,length*.5);
+        const sphere=new THREE.Sphere(center,Math.hypot(length*.5,r1*Math.max(1,aspect)));
+        this.lamps.push({pos:pos.clone(),dir,width,length,r0,r1,aspect,
+          rgb:new THREE.Color(color).multiplyScalar(strength),sphere,dist:0});
+      }
+      write(p,d,w,len,r0,r1,aspect,rgb,fade){
+        const [orig,dir,x,power]=this.attributes,i=this.count++;
+        orig.setXYZW(i,p.x,p.y,p.z,len);
+        dir.setXYZW(i,d.x,d.y,d.z,r0);
+        x.setXYZW(i,w.x,w.y,w.z,r1);
+        power.setXYZW(i,rgb.r*fade,rgb.g*fade,rgb.b*fade,aspect);
+      }
+      vehicle(id){
+        const car=fleet[id],f=car?.vfx;
+        if(!f||!car.wrapper.visible||!f.flareGroup.visible)return;
+        const frame=f.flareGroup.matrixWorld;
+        const strength=[.009,.055,.006,.014,.006][course]+.033*this.tunnel;
+        for(const lamp of f.bulbs){
+          const p=this.from.setFromMatrixPosition(lamp.matrixWorld);
+          const range=p.distanceToSquared(camera.position);
+          if(range>85*85)continue;
+          const sign=Math.sign(lamp.position.z);
+          const d=this.direction.set(1,-.025,.029*sign).transformDirection(frame);
+          const w=this.side.set(-.029*sign,0,1).transformDirection(frame);
+          const fade=1-THREE.MathUtils.smoothstep(range,43*43,85*85);
+          this.write(p,d,w,22.5,.117,1.05,2.65,this.headColor,strength*fade);
+        }
+      }
+      collect(){
+        const {smoothstep}=THREE.MathUtils;
+        this.count=0;
+        this.vehicle(selected);
+        for(const ai of aiCars)if(ai.group.visible)this.vehicle(ai.id);
+        this.viewProjection.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
+        this.frustum.setFromProjectionMatrix(this.viewProjection);
+        const nearby=this.nearby;
+        nearby.length=0;
+        for(const lamp of this.lamps){
+          const r=camera.position.distanceToSquared(lamp.pos);
+          if(r>146*146||!this.frustum.intersectsSphere(lamp.sphere))continue;
+          lamp.dist=r;
+          nearby.push(lamp);
+        }
+        nearby.sort((a,b)=>a.dist-b.dist);
+        const max=this.capacity-this.count;
+        const edge=nearby.length>max?Math.min(146*146,nearby[max].dist):146*146;
+        for(let i=0;i<Math.min(nearby.length,max);i++){
+          const l=nearby[i],fade=1-smoothstep(l.dist,edge*.42,edge);
+          this.write(l.pos,l.dir,l.width,l.length,l.r0,l.r1,l.aspect,l.rgb,fade);
+        }
+        this.lights.geometry.instanceCount=this.count;
+        for(const attr of this.attributes)attr.needsUpdate=true;
+      }
+      drawSun(renderer){
+        if(course===1||this.tunnel>.98)return;
+        const p=this.projectedSun.copy(course===4?moscow.citySun:sunDir);
+        p.transformDirection(camera.matrixWorldInverse);
+        if(p.z>=-.05)return;
+        p.applyMatrix4(camera.projectionMatrix);
+        const x=p.x*.5+.5,y=p.y*.5+.5;
+        const fade=1-THREE.MathUtils.smoothstep(Math.max(Math.abs(x-.5),Math.abs(y-.5)),.44,.515);
+        if(fade<=0)return;
+        const r=.34*camera.projectionMatrix.elements[5];
+        this.uniforms.sunDisk.value.set(x,y,r/camera.aspect,r);
+        const power=[.275,0,.185,.092,.105][course]*fade*(1-this.tunnel);
+        this.uniforms.sunlight.value.set(1,course===3?.91:.64,course===3?.81:.34).multiplyScalar(power);
+        renderer.render(this.sun,camera);
+      }
+      render(renderer,buffer){
+        const out=this.finish.uniforms;
+        out.scatterMix.value=this.enabled?1/3:0;
+        if(!this.enabled){out.scatterMap.value=null;return}
+        this.collect();
+        this.uniforms.sceneDepth.value=buffer.depthTexture;
+        this.uniforms.invClip.value.set(1/camera.near,1/camera.far);
+        this.uniforms.seconds.value=skyElapsed;
+        const alpha=renderer.getClearAlpha();
+        renderer.getClearColor(this.oldClear);
+        renderer.setRenderTarget(this.target);
+        renderer.setClearColor(0,0);
+        renderer.clear(true,false,false);
+        renderer.setClearColor(this.oldClear,alpha);
+        if(this.count)renderer.render(this.lights,camera);
+        this.drawSun(renderer);
+        out.scatterMap.value=this.target.texture;
+      }
+      dispose(){
+        this.target.dispose();
+        for(const item of [this.sun,this.lights]){
+          item.geometry.dispose();item.material.dispose();
+        }
+      }
+    }
+
     const composer=new EffectComposer(renderer);
     const bloomPass=new UnrealBloomPass(new THREE.Vector2(1,1),0.42,0.45,0.98);
-    composer.addPass(new RenderPass(scene,camera));composer.addPass(bloomPass);
+    const volumes=new VolumetricPass(bloomPass.finish);
+    composer.addPass(new RenderPass(scene,camera));
+    composer.addPass(volumes);
+    composer.addPass(bloomPass);
+
+    const volumeButton=el('btn-volumes');
+    function syncVolumeButton(){
+      volumeButton.textContent='Volumenlicht · '+(volumes.enabled?'An':'Aus');
+      volumeButton.setAttribute('aria-pressed',String(volumes.enabled));
+    }
+    volumeButton.addEventListener('click',()=>{
+      volumes.enabled=!volumes.enabled;
+      syncVolumeButton();
+      try{localStorage.setItem('gt-volume-light',volumes.enabled?'on':'off')}catch{}
+    });
+    syncVolumeButton();
 
     // Opacity is used only by the compositor. All tagged solid materials still
     // write normal depth. The additive sprites use separate RGB / mask blending.
@@ -2060,6 +2344,7 @@ const cityData=[["lBEAAPISlBEAAPISlBEAAPISlBEAAO7plBEAAO7plBEAAO7pbO4AAO7pbO4AAO
     [[-90,0],[0,0],[176,-15],[313,-102],[417,-64],[428,59],[345,151],[211,144],[118,89],[48,132],[112,226],[271,298],[285,403],[115,470],[-62,412],[-159,308],[-328,316],[-427,220],[-377,133],[-240,81],[-174,15]],
     [[-90,0],[0,0],[170,0],[276,69],[353,206],[328,287],[242,265],[153,164],[60,158],[17,234],[70,302],[182,355],[196,447],[59,490],[-110,466],[-195,407],[-152,342],[-64,299],[-99,208],[-246,196],[-360,131],[-331,46],[-215,0]]];
     function buildCourse(){
+      volumes.clearCourse();
       if(moscow){moscow.dispose();moscow=null}
       if(world){
         scene.remove(world);
@@ -2351,6 +2636,9 @@ const cityData=[["lBEAAPISlBEAAPISlBEAAPISlBEAAO7plBEAAO7plBEAAO7pbO4AAO7pbO4AAO
       p.addScaledVector(new THREE.Vector3(-v.z,0,v.x),13*side);
       const a=Math.atan2(-v.z,v.x);
       pole(i,p.x,4,p.z,.18,8,.18,a);lamp(i,p.x,8,p.z,2.4,.28,.7,a);stripe(i,p.x,3.8,p.z,.25,5,.25,a);
+      volumes.register(new THREE.Vector3(p.x,7.85,p.z),
+        new THREE.Vector3(v.z*side*.62,-1,-v.x*side*.62),v,10.8,.32,4.6,1.22,
+        [0xffd69a,0xbce5ff,0xffdbad,0xe6f4ff][course],[.131,.265,.068,.128][course]);
     }
     const sign=document.createElement('canvas');sign.width=2048;sign.height=160;
     const ink=sign.getContext('2d');ink.fillStyle='#181326';ink.fillRect(0,0,2048,160);ink.textAlign='center';ink.font='italic 900 106px sans-serif';ink.fillStyle='#ff5333';ink.fillText('///',240,117);ink.fillText('///',1808,117);ink.fillStyle='white';ink.fillText(courses[course].toUpperCase(),1024,117);
@@ -3055,6 +3343,10 @@ const cityData=[["lBEAAPISlBEAAPISlBEAAPISlBEAAO7plBEAAO7plBEAAO7pbO4AAO7pbO4AAO
         for(const sign of [-1,1]){
           for(let offset of [2.4,8.37]){
             const a=F(s),b=F(Math.min(s+9.4,E)),y=offset<4?8.23:7.96;
+            const spot=a(0,y,offset*sign).lerp(b(0,y,offset*sign),.5);
+            const aim=a(0,0,offset*sign*.76).lerp(b(0,0,offset*sign*.76),.5);
+            volumes.register(spot,aim.sub(spot),b(0,0,0).sub(a(0,0,0)),
+              9.25,.75,3.05,2.4,offset<4?0xffda96:0xacdaff,offset<4?.046:.066);
             quad(a(0,y,offset*sign-.18),a(0,y,offset*sign+.18),b(0,y,offset*sign+.18),b(0,y,offset*sign-.18),offset<4?0xfff0cc:0xe7f7ff)
           }
           if((s-T)%98===0&&s>T){
@@ -3360,6 +3652,10 @@ const cityData=[["lBEAAPISlBEAAPISlBEAAPISlBEAAO7plBEAAO7plBEAAO7pbO4AAO7pbO4AAO
         const z=side*(classic?16.8:12.98);
         place(s);
         const h=classic?6.75:9.55;
+        const source=point(0,classic?h+.3:h+.1,classic?z:z-side*3.23);
+        volumes.register(source,point(0,0,side*(classic?11:6)).sub(source),
+          point(1,0,0).sub(point(0,0,0)),classic?9.8:11,.29,4.4,1.18,
+          classic?0xffdda3:0xffe6c6,.052);
         cube(0,0,z,.42,.72,.42,0x484e52);
         cube(0,.72,z,.154,h-.82,.154,classic?0x354246:0x616969);
         if(classic){
@@ -3614,6 +3910,16 @@ const cityData=[["lBEAAPISlBEAAPISlBEAAPISlBEAAO7plBEAAO7plBEAAO7pbO4AAO7pbO4AAO
         spot(c,64,64,64,5,.65,'198,226,255');
         spot(c,64,64,20,20,.89,'255,255,255')
       });
+      // A tight headlight core lets the surrounding volume carry the soft halo.
+      const lensCore=canvasMap(128,128,c=>{
+        c.translate(64,64);
+        const halo=c.createRadialGradient(0,0,0,0,0,64);
+        for(const [r,a] of [[0,1],[.08,.82],[.16,.33],[.28,.092],[.50,.022],[.76,.006],[1,0]]){
+          halo.addColorStop(r,'rgba(215,237,255,'+a+')')
+        }
+        c.fillStyle=halo;c.fillRect(-64,-64,128,128);
+        spot(c,0,0,56,3,.44,'211,235,255')
+      });
       function lightPool(front){
         return canvasMap(512,256,c=>{
           let seed=5;
@@ -3703,12 +4009,12 @@ const cityData=[["lBEAAPISlBEAAPISlBEAAPISlBEAAO7plBEAAO7plBEAAO7pbO4AAO7pbO4AAO
         const jet=additiveMask(new THREE.ShaderMaterial({uniforms:{tick:{value:0},fire:{value:0}},
           vertexShader:jetVert,fragmentShader:jetFrag,side:THREE.DoubleSide}),true);
         jet.forceSinglePass=true;
-        const tips=[],flareGroup=new THREE.Group();frame.add(flareGroup);
-        const flareMat=additiveMask(new THREE.SpriteMaterial({map:lampFlare,color:new THREE.Color(1.65,2.2,3.2)}),true);
+        const bulbs=[],tips=[],flareGroup=new THREE.Group();frame.add(flareGroup);
+        const flareMat=additiveMask(new THREE.SpriteMaterial({map:lensCore,color:new THREE.Color(1.65,2.2,3.2)}),true);
         const tailMat=additiveMask(new THREE.SpriteMaterial({map:lampFlare,color:new THREE.Color(2.6,.01,.015)}),true);
         for(const sign of [-1,1]){
           const bulb=new THREE.Sprite(flareMat);
-          bulb.position.set(fx+.04,fy,fz*sign);bulb.scale.set(1.17,.82,1);flareGroup.add(bulb);
+          bulb.position.set(fx+.04,fy,fz*sign);bulb.scale.set(1.17,.82,1);flareGroup.add(bulb);bulbs.push(bulb);
           const back=new THREE.Sprite(tailMat);
           back.position.set(rx-.034,ry,rz*sign);back.scale.set(.85,.55,1);flareGroup.add(back);
           const out=new THREE.Mesh(tipGeo,jet);
@@ -3721,7 +4027,7 @@ const cityData=[["lBEAAPISlBEAAPISlBEAAPISlBEAAO7plBEAAO7plBEAAO7pbO4AAO7pbO4AAO
             lens.position.set(x,y,0);frame.add(lens)
           }
         }
-        car.vfx={model,hubs,pivot,ground,flareGroup,rear,head,tailMat,flareMat,shade,wash,streak,blue,tips,jet,ex,ey,prev:0,backfire:0,kick:0};
+        car.vfx={model,hubs,pivot,ground,flareGroup,bulbs,rear,head,tailMat,flareMat,shade,wash,streak,blue,tips,jet,ex,ey,prev:0,backfire:0,kick:0};
       }
       function reset(){
         light.intensity=0;
@@ -3758,7 +4064,14 @@ const cityData=[["lBEAAPISlBEAAPISlBEAAPISlBEAAO7plBEAAO7plBEAAO7pbO4AAO7pbO4AAO
         f.rear.emissiveIntensity=brake?3.5:.69;
         f.ground.visible=dist<73*73;f.flareGroup.visible=dist<165*165;
         f.tailMat.opacity=brake?.90:.23;
-        f.flareMat.opacity=course===1?.98:.78;
+        // Keep the lens glow on the emitting side. Hood cameras see the beam ahead.
+        const chassis=ai?ai.group:playerCar;
+        const dx=camera.position.x-chassis.position.x,dz=camera.position.z-chassis.position.z;
+        const yaw=chassis.rotation.y;
+        const facing=dx*Math.cos(yaw)-dz*Math.sin(yaw)-f.bulbs[0].position.x;
+        const visibility=smoothstep(facing/Math.max(1,Math.hypot(dx,dz)),0,.67);
+        for(const lamp of f.bulbs)lamp.visible=visibility>0;
+        f.flareMat.opacity=(course===1?.91:.71)*visibility;
         f.wash.material.opacity=course===1?.31:course===4?.14:.10;
         f.streak.material.opacity=brake?.78:course===1?.38:.22;
         f.backfire=Math.max(0,f.backfire-dt);
@@ -4654,6 +4967,7 @@ const cityData=[["lBEAAPISlBEAAPISlBEAAPISlBEAAO7plBEAAO7plBEAAO7pbO4AAO7pbO4AAO
       const {tunnel:T,end:E,bridge:B}=MSK;
       const {smoothstep}=THREE.MathUtils;
       const dark=smoothstep(s,T-7,T+17)-smoothstep(s,E-20,E+9);
+      volumes.tunnel=dark;
       const height=moscowHeight(s),theta=playerCar.rotation.y-physics.slide;
       const pitch=(moscowHeight(s+1)-moscowHeight(s-1))*.5;
       const field=el('district'),km=((s-START_LINE_T*L+L)%L/1000).toFixed(1).replace('.',',');
